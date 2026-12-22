@@ -12,10 +12,13 @@ printf '  %s\n' "$(printf '─%.0s' {1..92})"
 ./scripts/verifier-lab.sh 2>&1 | awk '
 /^══════/ {
   name = $0
-  sub(/^══════ /, "", name); sub(/ \(deleting.*/, "", name); sub(/ ══════$/, "", name)
+  sub(/^══════ /, "", name); sub(/ \((deleting|rewriting).*/, "", name); sub(/ ══════$/, "", name)
   next
 }
-/invalid access|invalid mem access/ {
+/^LOADED/ {
+  if (name != "" && !(name in seen)) { printf "  %-31s %s\n", name, "LOADED -- verifier accepted it"; seen[name] = 1 }
+}
+/invalid access|invalid mem access|invalid (indirect )?read from stack/ {
   err = $0; sub(/^ *[0-9]+:/, "", err); sub(/^ +/, "", err)
   if (name != "" && !(name in seen)) { printf "  %-31s %s\n", name, err; seen[name] = 1 }
 }
