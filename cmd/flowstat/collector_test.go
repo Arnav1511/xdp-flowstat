@@ -4,7 +4,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unsafe"
 
+	"github.com/cilium/ebpf"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
@@ -12,10 +14,12 @@ import (
 // without a kernel, root, or an attached program.
 type fakeSource struct {
 	vals [slotMax]uint64
+	ins  uint64
 	err  error
 }
 
 func (f fakeSource) counters() ([slotMax]uint64, error) { return f.vals, f.err }
+func (f fakeSource) inserts() (uint64, error)           { return f.ins, f.err }
 
 const header = `# HELP xdp_flowstat_packets_total Ingress packets observed by the XDP program, by address family and IP protocol.
 # TYPE xdp_flowstat_packets_total counter
@@ -75,7 +79,10 @@ func TestCollectorExposition(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newCollector(tt.src)
-			if err := testutil.CollectAndCompare(c, strings.NewReader(tt.want)); err != nil {
+			// Filtered to the protocol series: these nine are the
+			// cardinality contract, and Stage 6 must not change them.
+			if err := testutil.CollectAndCompare(c, strings.NewReader(tt.want),
+				"xdp_flowstat_packets_total"); err != nil {
 				t.Errorf("unexpected exposition:\n%v", err)
 			}
 		})
@@ -86,12 +93,29 @@ func TestCollectorExposition(t *testing.T) {
 func TestCollectorReportsReadError(t *testing.T) {
 	c := newCollector(fakeSource{err: errors.New("boom")})
 
-	err := testutil.CollectAndCompare(c, strings.NewReader(header))
+	err := testutil.CollectAndCompare(c, strings.NewReader(header), "xdp_flowstat_packets_total")
 	if err == nil {
 		t.Fatal("expected an error from the scrape, got nil")
 	}
 	if !strings.Contains(err.Error(), "boom") {
 		t.Errorf("error should mention the underlying cause, got: %v", err)
+	}
+}
+
+// The insert counter is one unlabelled series, and the whole exposition is
+// exactly 9 + 1 series no matter what the per-source map holds.
+func TestCollectorInsertsAndCardinality(t *testing.T) {
+	c := newCollector(fakeSource{ins: 1234})
+
+	const want = `# HELP xdp_flowstat_src_inserts_total Source addresses inserted into the per-source LRU map, including re-inserts after eviction.
+# TYPE xdp_flowstat_src_inserts_total counter
+xdp_flowstat_src_inserts_total 1234
+`
+	if err := testutil.CollectAndCompare(c, strings.NewReader(want), "xdp_flowstat_src_inserts_total"); err != nil {
+		t.Errorf("unexpected exposition:\n%v", err)
+	}
+	if n := testutil.CollectAndCount(c); n != slotMax+1 {
+		t.Errorf("collector exports %d series, want %d (9 protocol + 1 insert counter)", n, slotMax+1)
 	}
 }
 
@@ -143,5 +167,42 @@ func TestSlotCountMatchesBPFMap(t *testing.T) {
 	}
 	if m.KeySize != 4 {
 		t.Errorf("map key is %d bytes, Go writes uint32 (4)", m.KeySize)
+	}
+}
+
+// The per-source map is read by Go types that must match the C structs byte
+// for byte, and its type decides the read path (per-CPU values, batch lookup).
+// Like TestSlotCountMatchesBPFMap this parses the embedded ELF only.
+func TestSourceMapsMatchGo(t *testing.T) {
+	spec, err := loadFlowstat()
+	if err != nil {
+		t.Fatalf("load embedded collection spec: %v", err)
+	}
+
+	src, ok := spec.Maps["src_count"]
+	if !ok {
+		t.Fatal("compiled object has no map named src_count")
+	}
+	if src.Type != ebpf.LRUCPUHash {
+		t.Errorf("src_count is %v, want LRUCPUHash (BPF_MAP_TYPE_LRU_PERCPU_HASH)", src.Type)
+	}
+	if want := uint32(unsafe.Sizeof(srcKey{})); src.KeySize != want {
+		t.Errorf("src_count key is %d bytes, Go srcKey is %d", src.KeySize, want)
+	}
+	if want := uint32(unsafe.Sizeof(flowstatSrcVal{})); src.ValueSize != want {
+		t.Errorf("src_count value is %d bytes, Go flowstatSrcVal is %d", src.ValueSize, want)
+	}
+	if src.MaxEntries != defaultSrcMapSize {
+		t.Errorf("compiled-in src_count size %d differs from -src-map-size default %d",
+			src.MaxEntries, defaultSrcMapSize)
+	}
+
+	ins, ok := spec.Maps["src_inserts"]
+	if !ok {
+		t.Fatal("compiled object has no map named src_inserts")
+	}
+	if ins.Type != ebpf.PerCPUArray || ins.MaxEntries != 1 || ins.ValueSize != 8 {
+		t.Errorf("src_inserts is %v/%d entries/%d-byte values, want PerCPUArray/1/8",
+			ins.Type, ins.MaxEntries, ins.ValueSize)
 	}
 }
