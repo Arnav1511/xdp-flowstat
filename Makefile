@@ -1,4 +1,4 @@
-.PHONY: vmlinux generate build test clean up down lab lab-summary
+.PHONY: vmlinux generate build test itest clean up down lab lab-summary bench
 
 BPFTOOL ?= bpftool
 
@@ -22,6 +22,15 @@ build: generate
 
 test:
 	go test -race ./...
+
+# Integration tests: real program, veth pair, known sources. Compiled as you,
+# run as root, so the Go build cache never becomes root-owned.
+itest:
+	go test -c -tags integration -o bin/itest ./cmd/flowstat
+	sudo ./bin/itest -test.v -test.run Integration
+
+bench: build
+	sudo ./scripts/bench.sh
 
 lab:
 	sudo ./scripts/verifier-lab.sh
