@@ -29,7 +29,11 @@ import (
 // bpf2go compiles bpf/xdp_flowstat.c with clang and generates Go bindings that
 // embed the resulting ELF via go:embed. That is why the built binary needs
 // neither clang nor the .o file at runtime -- the bytecode ships inside it.
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -cc clang -cflags "-O2 -g -Wall -Werror -Wno-missing-declarations" flowstat ../../bpf/xdp_flowstat.c -- -I../../bpf
+//
+// No -cc flag here on purpose: bpf2go reads $BPF2GO_CC only as the *default*
+// for -cc, so a hardcoded "-cc clang" silently overrides it and every machine
+// compiles with whatever bare `clang` it has. Unset, it falls back to clang.
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -cflags "-O2 -g -Wall -Werror -Wno-missing-declarations" flowstat ../../bpf/xdp_flowstat.c -- -I../../bpf
 
 func main() {
 	iface := flag.String("iface", "", "interface to attach XDP to (required)")

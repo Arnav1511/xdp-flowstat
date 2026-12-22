@@ -30,7 +30,9 @@ jobs:
           echo "BPF2GO_STRIP=llvm-strip-19" >> "$GITHUB_ENV"
 
       - name: Compile the eBPF object and regenerate bindings
-        run: go generate ./...
+        run: |
+          $BPF2GO_CC --version | head -1
+          go generate ./...
 
       # Recompiling proves the C builds; this proves the committed object is
       # what that C builds to. Otherwise a stale flowstat_bpfel.o could ship
