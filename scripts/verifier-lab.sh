@@ -12,6 +12,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 SRC=bpf/xdp_flowstat.c
+CC=${BPF2GO_CC:-clang}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -53,7 +54,7 @@ run_sub() {
 }
 
 try_load() {
-	if ! clang -target bpf -O2 -g -Wall -Wno-missing-declarations \
+	if ! "$CC" -target bpf -O2 -g -Wall -Wno-missing-declarations \
 	          -I bpf -c "$TMP/v.c" -o "$TMP/v.o" 2>"$TMP/cc.log"; then
 		echo "UNEXPECTED: failed to COMPILE"; cat "$TMP/cc.log"; return
 	fi
@@ -96,7 +97,7 @@ run "BOUNDS 5: IPv6 option header"   '(opt + 1) > data_end'
 run "BOUNDS 6: IPv6 fragment header" '(fh + 1) > data_end'
 
 printf '\n══════ baseline: unmodified program ══════\n'
-clang -target bpf -O2 -g -Wall -Wno-missing-declarations -I bpf -c "$SRC" -o "$TMP/ok.o"
+"$CC" -target bpf -O2 -g -Wall -Wno-missing-declarations -I bpf -c "$SRC" -o "$TMP/ok.o"
 # -d prints the verifier log even on success, so the complexity cost is visible.
 bpftool -d prog load "$TMP/ok.o" /sys/fs/bpf/vlab 2>&1 | grep -E "^processed" \
 	|| echo "(loaded, but no 'processed' line -- try without -d)"
