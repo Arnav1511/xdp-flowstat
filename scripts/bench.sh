@@ -24,9 +24,8 @@
 #     throughput runs, which run with stats off.
 #
 # Bounded by construction: pktgen is always given a finite packet count,
-# calibrated per mode to last about SECONDS. "Send forever, then echo stop"
-# depends on the stop getting CPU time while a kernel thread floods the box; a
-# finite count ends by itself even if this script is killed.
+# calibrated per mode to last about SECONDS, so the flood ends by itself even
+# if this script is killed.
 #
 # Safety: only ever touches veth-fs0 / veth-fs1 / netns flowstat, created by
 # scripts/veth-up.sh. The destination is 10.200.0.1, an address local to this
@@ -100,6 +99,26 @@ trap cleanup EXIT
 # --- pktgen ------------------------------------------------------------------
 pg() { ip netns exec "$NS" sh -c "echo '$2' > $PG/$1"; }
 
+# DO NOT REMOVE. By default pktgen keeps its own reference to every skb it
+# sends. Generic XDP on the receiving end of a veth then gets a shared skb, and
+# on a 7.0 kernel that takes the whole machine down within 1,000 packets
+# (reproduced on throwaway VMs; detached and native mode survive, and so does
+# generic with !SHARED). The likely cause is pskb_expand_head(), which has a
+# BUG_ON for shared skbs. Received traffic is not shared like this, so it is a
+# hazard of the generator, not of the XDP program.
+#
+# A kernel whose pktgen has no SHARED flag cannot turn the behaviour off, so
+# refuse to run there rather than risk it.
+unshare_skbs() {
+	local dev="$PG/$TX_IF"
+	ip netns exec "$NS" grep -q 'Flags:.*SHARED' "$dev" ||
+		die "this kernel's pktgen has no SHARED flag; generic XDP could crash the machine"
+	pg "$TX_IF" "flag !SHARED"
+	if ip netns exec "$NS" grep -q 'Flags:.*SHARED' "$dev"; then
+		die "could not clear pktgen's SHARED flag; refusing to run"
+	fi
+}
+
 pktgen_setup() {
 	pg "kpktgend_$PG_CPU" "rem_device_all"
 	pg "kpktgend_$PG_CPU" "add_device $TX_IF"
@@ -107,6 +126,7 @@ pktgen_setup() {
 	# veth may modify the skb it is handed, so pktgen must not reuse one.
 	pg "$TX_IF" "clone_skb 0"
 	pg "$TX_IF" "delay 0"
+	unshare_skbs
 	pg "$TX_IF" "dst $DST_IP"
 	pg "$TX_IF" "dst_mac $RX_MAC"
 	# A spread of sources, so the per-source map does lookups and updates

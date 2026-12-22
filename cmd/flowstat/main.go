@@ -124,7 +124,7 @@ func main() {
 			log.Printf("metrics server shutdown: %v", err)
 		}
 	}()
-	log.Printf("serving http://localhost%s/metrics and /topn", *addr)
+	log.Printf("serving /metrics and /topn on %s", *addr)
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()

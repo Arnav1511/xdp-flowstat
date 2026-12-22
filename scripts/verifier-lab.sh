@@ -77,6 +77,9 @@ try_load() {
 		echo "   [...]"
 		grep -E "$VERDICT|offset is outside|^processed" "$TMP/log" \
 			| sed 's/^/   /'
+	else
+		# Verdict already shown; the totals may still be below the fold.
+		tail -n +21 "$TMP/log" | grep -E '^processed' | sed 's/^/   /'
 	fi
 	rm -f /sys/fs/bpf/vlab 2>/dev/null
 }
@@ -88,6 +91,8 @@ run "NULL CHECK (map lookup)"        'if (!val)'
 run "NULL CHECK (src lookup)"        'if (!v)'
 run "NULL CHECK (src re-lookup)"     'if (!again)'
 run "NULL CHECK (insert counter)"    'if (!n)'
+# Expected to load for root on kernels that let privileged programs read
+# uninitialised stack. See "What the verifier does not catch" in the README.
 run_sub "KEY ZEROING (IPv4 src key)" 'struct src_key key4 = {};' 'struct src_key key4;'
 run "BOUNDS 1: ethernet header"      '(eth + 1) > data_end'
 run "BOUNDS 2: VLAN header"          '(vh + 1) > data_end'
