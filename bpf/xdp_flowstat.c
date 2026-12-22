@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //
-// Stage 5: count ingress packets by address family and IP protocol.
+// Count ingress packets by address family and IP protocol (Stage 3-5), and
+// packets/bytes per source address in a bounded LRU map (Stage 6).
 //
 // Handles VLAN-tagged frames (802.1Q and QinQ) and IPv6, including a bounded
 // walk over IPv6 extension headers. Every path returns XDP_PASS.
@@ -48,6 +49,52 @@ struct {
 	__type(value, __u64);
 } proto_count SEC(".maps");
 
+// ---------------------------------------------------------------------------
+// Stage 6: per-source counters.
+//
+// One key shape for both families. IPv4 sources are stored IPv4-mapped
+// (::ffff:a.b.c.d, RFC 4291 2.5.5.2), so a single map and a single userspace
+// decoder cover both. The one ambiguity -- a real IPv6 packet whose source is
+// literally ::ffff:a.b.c.d -- is accepted: such addresses are not meant to
+// appear on the wire, and if one does it is counted with that IPv4 host.
+struct src_key {
+	__be32 addr[4];
+};
+
+// Bytes are the L2 frame length (data_end - data): what crossed the wire into
+// this hook, minus the FCS the NIC strips. Not the IP total length.
+struct src_val {
+	__u64 packets;
+	__u64 bytes;
+};
+
+// LRU, so the map can never fill up and stop counting: inserting into a full
+// LRU map evicts the least-recently-used entry instead of failing. PERCPU, so
+// -- like proto_count -- each CPU bumps its own copy of the value with a plain
+// add and no atomics; userspace sums the copies on read.
+//
+// max_entries here is only the compiled-in default. The loader overwrites it
+// from -src-map-size before the map is created. LRU maps are always
+// preallocated (BPF_F_NO_PREALLOC is rejected for them), so the full
+// max_entries * possible_cpus * sizeof(src_val) is reserved at load time,
+// not grown under traffic.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct src_key);
+	__type(value, struct src_val);
+} src_count SEC(".maps");
+
+// How many sources have been inserted into src_count, ever. A fixed
+// one-series counter: a steep rate here while the top-N is stable is the
+// signature of a spoofed-source flood churning the LRU.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} src_inserts SEC(".maps");
+
 static __always_inline void count(__u32 slot)
 {
 	__u64 *val = bpf_map_lookup_elem(&proto_count, &slot);
@@ -58,6 +105,57 @@ static __always_inline void count(__u32 slot)
 		return;
 
 	*val += 1;
+}
+
+static __always_inline void count_insert(void)
+{
+	__u32 zero = 0;
+	__u64 *n = bpf_map_lookup_elem(&src_inserts, &zero);
+
+	if (!n)
+		return;
+	*n += 1;
+}
+
+static __always_inline void count_src(const struct src_key *key, __u64 bytes)
+{
+	struct src_val *v = bpf_map_lookup_elem(&src_count, key);
+
+	// NULL CHECK -- unlike the array lookups above, this one really can
+	// return NULL at runtime: the source is new, or was evicted.
+	if (!v)
+		goto insert;
+
+	v->packets += 1;
+	v->bytes   += bytes;
+	return;
+
+insert:;
+	struct src_val init = { .packets = 1, .bytes = bytes };
+
+	// From a BPF program, an update on a per-CPU map writes only *this*
+	// CPU's copy and zeroes the others, which is exactly what a first
+	// sighting should do.
+	//
+	// BPF_NOEXIST, not BPF_ANY: two CPUs can both miss the lookup for the
+	// same new source. NOEXIST makes exactly one insert win, so
+	// src_inserts counts each source once. The loser falls through and
+	// bumps its own copy of the entry the winner created.
+	if (bpf_map_update_elem(&src_count, key, &init, BPF_NOEXIST) == 0) {
+		count_insert();
+		return;
+	}
+
+	struct src_val *again = bpf_map_lookup_elem(&src_count, key);
+
+	// Can still be NULL: the entry may have been evicted between the
+	// failed insert and here. Dropping one sample in that window is
+	// cheaper and more honest than a retry loop the verifier must bound.
+	if (!again)
+		return;
+
+	again->packets += 1;
+	again->bytes   += bytes;
 }
 
 static __always_inline __u32 v4_slot(__u8 proto)
@@ -133,6 +231,18 @@ int xdp_flowstat(struct xdp_md *ctx)
 			return XDP_PASS;
 
 		count(v4_slot(ip->protocol));
+
+		// The key is zeroed first. Every byte of a map key is hashed and
+		// compared, so stale stack bytes would make one source appear as
+		// many. On unprivileged loads the verifier also refuses to pass
+		// uninitialised stack to a helper; privileged loads on newer
+		// kernels are allowed to, so this line is correctness, not just
+		// a proof obligation. saddr sits at offset 12, inside the 20
+		// bytes BOUNDS CHECK 3 already proved, so no new check is needed.
+		struct src_key key4 = {};
+		key4.addr[2] = bpf_htonl(0x0000ffff);
+		key4.addr[3] = ip->saddr;
+		count_src(&key4, data_end - data);
 		return XDP_PASS;
 	}
 
@@ -142,6 +252,15 @@ int xdp_flowstat(struct xdp_md *ctx)
 		// BOUNDS CHECK 4 -- the fixed 40-byte IPv6 header.
 		if ((void *)(ip6 + 1) > data_end)
 			return XDP_PASS;
+
+		// saddr is bytes [8, 24) of the 40 BOUNDS CHECK 4 proved. All
+		// four words are written, so the key needs no zeroing here.
+		struct src_key key6;
+		key6.addr[0] = ip6->saddr.in6_u.u6_addr32[0];
+		key6.addr[1] = ip6->saddr.in6_u.u6_addr32[1];
+		key6.addr[2] = ip6->saddr.in6_u.u6_addr32[2];
+		key6.addr[3] = ip6->saddr.in6_u.u6_addr32[3];
+		count_src(&key6, data_end - data);
 
 		__u8 nexthdr = ip6->nexthdr;
 		void *cur    = (void *)(ip6 + 1);

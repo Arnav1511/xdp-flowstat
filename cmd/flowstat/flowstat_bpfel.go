@@ -8,15 +8,29 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"structs"
 
 	"github.com/cilium/ebpf"
 )
+
+type flowstatSrcKey struct {
+	_    structs.HostLayout
+	Addr [4]uint32
+}
+
+type flowstatSrcVal struct {
+	_       structs.HostLayout
+	Packets uint64
+	Bytes   uint64
+}
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	flowstatMapProtoCount   = "proto_count"
+	flowstatMapSrcCount     = "src_count"
+	flowstatMapSrcInserts   = "src_inserts"
 	flowstatProgXdpFlowstat = "xdp_flowstat"
 )
 
@@ -70,6 +84,8 @@ type flowstatProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type flowstatMapSpecs struct {
 	ProtoCount *ebpf.MapSpec `ebpf:"proto_count"`
+	SrcCount   *ebpf.MapSpec `ebpf:"src_count"`
+	SrcInserts *ebpf.MapSpec `ebpf:"src_inserts"`
 }
 
 // flowstatVariableSpecs contains global variables before they are loaded into the kernel.
@@ -99,11 +115,15 @@ func (o *flowstatObjects) Close() error {
 // It can be passed to loadFlowstatObjects or ebpf.CollectionSpec.LoadAndAssign.
 type flowstatMaps struct {
 	ProtoCount *ebpf.Map `ebpf:"proto_count"`
+	SrcCount   *ebpf.Map `ebpf:"src_count"`
+	SrcInserts *ebpf.Map `ebpf:"src_inserts"`
 }
 
 func (m *flowstatMaps) Close() error {
 	return _FlowstatClose(
 		m.ProtoCount,
+		m.SrcCount,
+		m.SrcInserts,
 	)
 }
 
