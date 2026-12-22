@@ -32,6 +32,12 @@ jobs:
       - name: Compile the eBPF object and regenerate bindings
         run: go generate ./...
 
+      # Recompiling proves the C builds; this proves the committed object is
+      # what that C builds to. Otherwise a stale flowstat_bpfel.o could ship
+      # in the binary while CI stays green.
+      - name: Committed eBPF object matches the source
+        run: git diff --exit-code -- cmd/flowstat/
+
       - name: go vet
         run: go vet ./...
 
@@ -46,5 +52,28 @@ jobs:
           sudo apt-get install -y --no-install-recommends shellcheck
           shellcheck -S warning scripts/*.sh
 
-  # The verifier lab needs root and a live kernel, so it cannot run here.
-  # Everything above is reproducible without either.
+  # Loads the real program into the runner's kernel, attaches it to a veth
+  # pair in generic and native mode, sends pings from known sources, and
+  # asserts the per-source and per-protocol counts. GitHub's hosted runners
+  # give passwordless sudo, so this runs on every push.
+  integration:
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - name: Kernel
+        run: uname -a
+
+      # Compile as the normal user, run only the binary as root, so the Go
+      # build cache is never written by root.
+      - name: Build the integration test binary
+        run: go test -c -tags integration -o bin/itest ./cmd/flowstat
+
+      - name: Run integration tests (root)
+        run: sudo ./bin/itest -test.v -test.run Integration
