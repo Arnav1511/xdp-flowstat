@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>xdp-flowstat packet path</title>
+<meta name="claude:search" content="An interactive explainer of the xdp-flowstat eBPF program. Pick a packet and step through each check, map update and exit it takes in the kernel, then see how userspace reads the counters.">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#071a2e);--ink:light-dark(#0a2540,#e8f3fc);--soft:light-dark(#e7f3fc,#0f2d4a);--hot:light-dark(#c2255c,#ff8fb0);--line:light-dark(#8aa5bd,#46698a)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk","Segoe UI",Helvetica,Arial,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.band>*{max-width:1240px;margin-inline:auto}
+.hero{background:#0a2540;color:#fff;--ink:#fff;--soft:#12395c;--hot:#ff8fb0;--line:#5d86aa}
+.soft{background:var(--soft)}
+h1{font-size:clamp(32px,5vw,52px);font-weight:300;line-height:1.05;margin-block:0 12px}
+h2{font-size:28px;font-weight:400;line-height:1.15;margin-block:0 12px}
+p{max-width:70ch}
+code{font:.92em ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+a{color:inherit}
+label{display:block;font-weight:600;margin-bottom:6px}
+select,button{font:inherit;min-height:44px;padding:8px 16px;border:1px solid var(--line);border-radius:4px;background:var(--soft);color:var(--ink)}
+select{width:100%;max-width:520px}
+button{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+.controls{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
+.demo{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:28px;margin-top:24px}
+ol{list-style:none;margin:0;padding:0}
+.path li{display:grid;grid-template-columns:20px minmax(0,1fr);gap:12px;padding:9px 0;opacity:.5}
+.path li::before{content:"";width:16px;height:16px;margin-top:5px;border:2px solid var(--line);border-radius:50%}
+.path .done,.path .now{opacity:1}
+.path .done::before{background:var(--line)}
+.path .now::before{background:var(--hot);border-color:var(--hot)}
+.path .now b{color:var(--hot)}
+.path span{display:block}
+.maps{background:var(--soft);padding:20px;border-radius:4px;align-self:start}
+.maps h2{font-size:20px}
+.maps dt{font-weight:600;margin-top:12px}
+.maps dd{margin:0}
+.maps .hit{color:var(--hot);font-weight:600}
+.scroll{overflow-x:auto}
+.scroll img{display:block;min-width:720px;width:100%;height:auto}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:28px}
+h3{margin:0 0 6px;font-size:18px}
+@media(max-width:760px){.demo{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<header class="band hero">
+  <h1>What happens to one packet</h1>
+  <p>xdp-flowstat counts packets inside the kernel, before the network stack sees them. Choose a packet and step through the checks it passes and the counters it changes.</p>
+  <label for="pick">Packet</label>
+  <select id="pick"></select>
+  <div class="controls">
+    <button id="next">Next step</button>
+    <button id="back">Back</button>
+    <button id="all">Show whole path</button>
+  </div>
+  <div class="demo">
+    <ol class="path" id="path" aria-live="polite"></ol>
+    <div class="maps"><h2>Kernel maps</h2><dl id="maps"></dl></div>
+  </div>
+</header>
+
+<section class="band">
+  <h2>The kernel writes, userspace reads on request</h2>
+  <p>The program and the Go process share nothing but three maps. Nothing polls for metrics in the background: a scrape or a request triggers the read. (The console line printed every two seconds is the one exception.)</p>
+  <div class="scroll" tabindex="0" role="region" aria-label="Architecture diagram"><img src="architecture.svg" alt="Packets enter the XDP program in the kernel, which updates three maps and passes every packet on. The Go process reads the maps for /metrics and /topn."></div>
+</section>
+
+<section class="band soft">
+  <h2>From maps to answers</h2>
+  <div class="cols">
+    <div><h3><code>/metrics</code></h3><p>Sums each counter across CPUs and exports nine protocol series plus one insert counter. No source address ever becomes a label, so the number of series cannot grow with traffic.</p></div>
+    <div><h3><code>/topn</code></h3><p>Reads the source map in batches, sums each source across CPUs, keeps the best N in a small heap and returns JSON. Ties break by address, so equal sources never swap places.</p></div>
+    <div><h3>When the source map fills</h3><p>The kernel evicts entries that have not been used recently and keeps counting. An evicted source starts again from one. A sharp rise in <code>xdp_flowstat_src_inserts_total</code> is the warning that this is happening.</p></div>
+  </div>
+</section>
+
+<section class="band">
+  <h2>What it never does</h2>
+  <p>Every path ends in <code>XDP_PASS</code>. The program observes traffic; it does not drop, change or redirect it. The loader also refuses to attach to an interface that carries a default route unless you pass <code>-force</code>.</p>
+  <p><a href="https://github.com/Arnav1511/xdp-flowstat">Source and full documentation</a></p>
+</section>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const eth = ['Ethernet header', 'At least 14 bytes are present, so the EtherType can be read.'];
+const pass = ['XDP_PASS', 'The packet continues to the network stack, unchanged.'];
+const proto = s => ['Count the protocol', `This CPU's copy of ${s} goes up by one. No atomic is needed.`, 'proto', `${s} +1`];
+const known = (a, n) => ['Count the source', `${a} is already in the map. This CPU adds one packet and ${n} bytes.`, 'src', `${a}: +1 packet, +${n} bytes`];
+const packets = [
+  ['IPv4 ping from a known source', [eth,
+    ['VLAN tags', 'None. The loop exits straight away.'],
+    ['IPv4 header', 'All 20 bytes are present. This proves both the protocol and source fields.'],
+    proto('ipv4/icmp'), known('10.200.0.2', 98), pass]],
+  ['IPv4 TCP from a new source', [eth,
+    ['VLAN tags', 'None.'],
+    ['IPv4 header', 'All 20 bytes are present.'],
+    proto('ipv4/tcp'),
+    ['Look up the source', '10.200.0.7 is not in the map. A hash lookup can return NULL, so the check matters at runtime.'],
+    ['Insert the source', 'Inserted only if no other CPU got there first. If the map has no free entry, an old one is evicted.', 'src', '10.200.0.7: 1 packet, 74 bytes'],
+    ['Count the insert', 'Only the CPU that won the insert counts it.', 'ins', '+1'], pass]],
+  ['IPv6 UDP, VLAN tagged, one extension header', [eth,
+    ['VLAN tags', 'One 802.1Q tag. Four more bytes are checked, then the inner EtherType is read. At most two tags are followed.'],
+    ['IPv6 header', 'All 40 bytes are present.'],
+    known('fd00::2', 140),
+    ['Extension headers', 'One hop-by-hop header. Its length comes from the packet, so the next read must be proved again from zero. At most four are followed.'],
+    proto('ipv6/udp'), pass]],
+  ['ARP request', [eth,
+    ['VLAN tags', 'None.'],
+    ['Not IPv4 or IPv6', 'There is no IP source address, so the source map is untouched.'],
+    proto('non_ip/other'), pass]],
+  ['Truncated IPv4 header', [eth,
+    ['VLAN tags', 'None.'],
+    ['IPv4 header', 'Fewer than 20 bytes remain. The bounds check fails and nothing is counted.'], pass]],
+];
+const mapInfo = [['proto', 'proto_count'], ['src', 'src_count'], ['ins', 'src_inserts']];
+let steps = packets[0][1], at = 0;
+
+$('pick').innerHTML = packets.map((p, i) => `<option value="${i}">${p[0]}</option>`).join('');
+const draw = () => {
+  $('path').innerHTML = steps.map(([t, d], i) =>
+    `<li class="${i < at ? 'done' : i === at ? 'now' : ''}"${i === at ? ' aria-current="step"' : ''}><div><b>${t}</b><span>${d}</span></div></li>`).join('');
+  $('maps').innerHTML = mapInfo.map(([k, name]) => {
+    const i = steps.findIndex(s => s[2] === k), on = i >= 0 && i <= at;
+    return `<dt><code>${name}</code></dt><dd class="${on ? 'hit' : ''}">${on ? steps[i][3] : 'no change'}</dd>`;
+  }).join('');
+  $('back').disabled = at === 0;
+  $('next').disabled = $('all').disabled = at === steps.length - 1;
+};
+$('pick').onchange = e => { steps = packets[e.target.value][1]; at = 0; draw(); };
+$('next').onclick = () => { at++; draw(); };
+$('back').onclick = () => { at--; draw(); };
+$('all').onclick = () => { at = steps.length - 1; draw(); };
+draw();
+}
+</script>
+</body>
+</html>

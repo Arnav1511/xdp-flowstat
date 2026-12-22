@@ -3,9 +3,9 @@
 [![CI](https://github.com/Arnav1511/xdp-flowstat/actions/workflows/ci.yml/badge.svg)](https://github.com/Arnav1511/xdp-flowstat/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-An XDP program that counts ingress packets by address family and IP protocol at
-the NIC driver layer, exposes the counters through an eBPF map, and serves them
-as Prometheus metrics.
+An XDP program that counts ingress packets by address family, IP protocol and
+source address before the kernel network stack sees them. A Go loader serves
+the protocol counters as Prometheus metrics and the busiest sources as JSON.
 
 It is small on purpose. The interesting part is not the counting — it is where
 the counting happens, and what the kernel makes you prove before it will let you
@@ -17,8 +17,16 @@ xdp_flowstat_packets_total{family="ipv6",protocol="icmp"}    8
 xdp_flowstat_packets_total{family="non_ip",protocol="other"} 9
 ```
 
+![Packets enter the XDP program, which updates three BPF maps and passes every packet to the network stack. The Go process reads the maps when /metrics or /topn is requested.](docs/architecture.svg)
+
+To follow one packet through each check and map update, open
+[docs/index.html](docs/index.html) in a browser after cloning. It is a single
+page with no dependencies.
+
 - [Quick start](#quick-start)
 - [How it works](#how-it-works) — XDP's position, CO-RE, the verifier, complexity
+- [Top talkers](#top-talkers): the LRU map, eviction, floods, read cost
+- [Throughput](#throughput): what was measured, where, and how to repeat it
 - [Design decisions](#design-decisions)
 - [What it does not do](#what-it-does-not-do)
 - [Reference](#reference)
@@ -33,8 +41,9 @@ make up                 # create an isolated veth pair in its own netns (runs su
 sudo ./bin/flowstat -iface veth-fs0 -mode native
 
 # elsewhere
-curl -s localhost:2112/metrics | grep xdp_flowstat
 sudo ip netns exec flowstat ping -c 5 10.200.0.1
+curl -s localhost:2112/metrics | grep xdp_flowstat
+curl -s localhost:2112/topn
 ```
 
 Ctrl-C detaches. `make down` removes the harness.
@@ -82,12 +91,9 @@ Consequences:
 - **`XDP_TX` and `XDP_REDIRECT`** can bounce or forward a packet without the
   stack ever seeing it. Load balancers and DDoS scrubbers live here.
 
-**No throughput numbers are claimed here.** Every measurement in this document
-is of *verifier* behaviour, taken on this machine with the method shown. Packet
-rates depend on NIC, driver, ruleset size and traffic mix; quoting a ratio
-without a rig to back it would be the one unearned number in the file. The
-structural argument — XDP runs before `alloc_skb()`, so a drop skips that
-cost — stands on its own without one.
+**`XDP_DROP` is not measured here.** This program only ever passes packets, so
+[Throughput](#throughput) measures what *observing* costs. The argument above
+rests on where the hook sits, not on a benchmark.
 
 ### What XDP cannot do that tc BPF can
 
@@ -144,7 +150,7 @@ genuinely renamed or removed, unless guarded with `bpf_core_field_exists()`; and
 the nasty one — a field whose *meaning* changed while its layout did not. CO-RE
 fixes layout, not semantics, so that loads fine and reports garbage.
 
-**Honest scope note.** This program does not actually need CO-RE. `struct
+**Scope note.** This program does not actually need CO-RE. `struct
 xdp_md` is stable UAPI and `ethhdr`/`iphdr`/`ipv6hdr` are wire formats; none of
 them move. Compiling with and without `preserve_access_index` yields identical
 offsets (`0xc`, `0xe`, `0x22`, `0x9`). CO-RE earns its keep when you read
@@ -190,26 +196,35 @@ so re-reading `ctx->data` resets it; and any helper that can move the packet
 
 Map lookups fail differently. `bpf_map_lookup_elem` returns
 `PTR_TO_MAP_VALUE_OR_NULL`, a type that is not dereferenceable at all. The NULL
-check narrows the **type**, not a range — and at runtime a lookup on an array
-map with an in-range key can never return NULL. You are not defending against a
-failure; you are discharging a proof obligation.
+check narrows the **type**, not a range.
+
+What that check is *for* depends on the map. An array lookup with an in-range
+key can never return NULL at runtime, so there the check only satisfies the
+verifier. A hash lookup returns NULL whenever the key is absent, so in
+`count_src` it is ordinary, necessary control flow.
 
 ### The proof chain, measured
 
-`scripts/verifier-lab.sh` deletes each safety check in turn, compiles, and tries
+`scripts/verifier-lab.sh` removes each safety check in turn, compiles, and tries
 to load. **Every variant compiles cleanly** — the verifier is a load-time gate,
-not a compile-time one. Measured on 7.0.0-31-generic:
+not a compile-time one. Measured with clang 19.1.1 on a GitHub-hosted runner,
+kernel 7.0.0-1020-azure, by the
+[Measure workflow](.github/workflows/measure.yml); `make lab` repeats it locally:
 
 | Check deleted | `off` | `r` proven | processed | states |
 |---|---|---|---|---|
-| NULL (map lookup) | — | — | 17 | 2 |
+| NULL (source lookup) | — | — | 75 | 7 |
+| NULL (source re-lookup) | — | — | 114 | 11 |
+| NULL (protocol counter) | — | — | *loads* | |
+| NULL (insert counter) | — | — | *loads* | |
+| zeroing the IPv4 key | — | — | *loads* | |
 | ethernet header | 12 | **0** | 5 | 0 |
-| VLAN header | 16 | 14 | 27 | 3 |
-| IPv4 header | 31 | 22 | 47 | 5 |
-| IPv6 header | 28 | 22 | 105 | 11 |
-| IPv6 option header | 63 | 62 | 129 | 13 |
-| IPv6 fragment header | 70 | **0** ⚠ | 241 | 25 |
-| *baseline, all present* | — | — | **1220** | **121** |
+| VLAN header | 16 | 14 | 26 | 2 |
+| IPv4 header | 31 | 22 | 45 | 4 |
+| IPv6 header | 30 | 22 | 152 | 15 |
+| IPv6 option header | 63 | 62 | 203 | 19 |
+| IPv6 fragment header | 70 | **0** ⚠ | 314 | 30 |
+| *baseline, all present* | — | — | **1585** | **147** |
 
 Every `off` reconciles against the parse position. `off=31` is 14 (ethernet) +
 4 + 4 (two VLAN tags) + 9 (`ip->protocol`) — the verifier followed the VLAN loop
@@ -220,7 +235,7 @@ Each rejection is the *next* thing wanting more range than the *previous* check
 established.
 
 **The fragment-header row is the interesting one.** Every other rejection reads
-`id=0`; that one reads `R1(id=8, off=70, r=0)` — a fresh pointer id, and a
+`id=0`; that one reads `R5(id=9, off=70, r=0)` — a fresh pointer id, and a
 proven range back to zero. The cause is one line in the extension-header walk:
 
 ```c
@@ -233,6 +248,25 @@ it genuinely does not know where `cur` landed — only an upper bound. So the ne
 check is not defensive repetition: after a variable advance you are proving
 things from scratch, every iteration. If you ever see `id=N` with `r=0` deep in
 a program, that is the tell.
+
+### What the verifier does not catch
+
+Three variants load. Each one is worth understanding.
+
+**The two array NULL checks.** When the verifier can see that an array key is a
+constant within bounds, it knows the lookup cannot fail and drops the NULL
+requirement. Whether it *can* see that depends on where the compiler put the
+key. Stage 5 of this program stored it at `fp-12`, halfway into an 8-byte stack
+slot, where constants are not tracked, and deleting the check was rejected. The
+current build stores it at `fp-24`, which is aligned, and the same deletion
+loads. Both were tested on the same kernel version. The checks stay: a proof
+that depends on the compiler's stack layout is not one to rely on.
+
+**Zeroing the source key.** Passing uninitialised stack to a helper used to be
+rejected for everyone. This kernel allows it for a privileged loader, so the
+variant loads and would hash leftover stack bytes into the key, letting one
+source show up as several. That is a correctness bug, and the verifier only
+promises safety.
 
 ### Complexity
 
@@ -250,15 +284,15 @@ if (attr->insn_cnt == 0 ||
   how many instructions the verifier *walks* while exploring paths.
 
 Because verification is path-sensitive, the second grows faster than the first.
-Adding VLAN and IPv6 parsing here took the program from **57 to 196
-instructions** (3.4×) but from a handful to **1,220 processed** — roughly 6× the
-static size. A few-hundred-instruction program with heavy branching can exhaust
+Adding VLAN and IPv6 parsing took the program from **57 to 196 instructions**
+and to **1,220 processed**. Per-source counting took it to **292 instructions**
+and **1,585 processed**, a bit over 5× the static size. A few-hundred-instruction program with heavy branching can exhaust
 a million verifier steps while nowhere near the size limit, and fails with
 `BPF program is too large. Processed N insn`.
 
 What keeps it tractable is **state pruning**: the verifier caches states at
 branch points and stops when it reaches one it has already proven equivalent or
-more general. This program peaks at `max_states_per_insn 5` across 121 states.
+more general. This program peaks at `max_states_per_insn 5` across 147 states.
 Code that defeats pruning — unrolled loops with varying constants, many distinct
 register states — is what actually burns the budget. The fixes are making code
 uniform, `bpf_loop()`, or splitting into tail calls or global subprograms that
@@ -297,6 +331,135 @@ BPF iterators.
 
 ---
 
+## Top talkers
+
+`GET /topn` returns the busiest source addresses, IPv4 and IPv6 together:
+
+```json
+{
+  "generated_at": "2026-12-23T04:30:00Z",
+  "by": "packets",
+  "map_entries": 2,
+  "map_capacity": 4096,
+  "inserts_total": 2,
+  "top": [
+    { "addr": "10.200.0.2", "packets": 7, "bytes": 686 },
+    { "addr": "fd00:200::2", "packets": 5, "bytes": 590 }
+  ]
+}
+```
+
+`?n=5` overrides `-topn` for one request, and `?by=bytes` ranks by bytes. Bytes
+are whole Ethernet frames as XDP sees them, without the FCS.
+
+**One 16-byte key for both families.** IPv4 is stored IPv4-mapped
+(`::ffff:a.b.c.d`). An IPv6 packet whose source is literally such an address
+shares a counter with that IPv4 host. Those addresses should not appear on the
+wire, and a test pins the behaviour.
+
+**No new packet bounds checks.** Both source fields lie inside headers the
+program had already proven readable.
+
+**Two CPUs, one new source.** Both can miss the lookup at the same moment. The
+insert uses `BPF_NOEXIST`, so exactly one succeeds and is counted in
+`src_inserts`. The other looks the entry up again and adds to its own copy. If
+the entry has already been evicted by then, that one sample is dropped.
+
+### What eviction does
+
+An LRU map never refuses a new source; it evicts an old one. Three consequences:
+
+- **It is approximate.** The kernel tracks "referenced recently" with a flag per
+  entry, not a strict order.
+- **It starts before the map is full.** Free entries are handed to CPUs in
+  batches, so some sit reserved on one CPU while another has to evict. In the
+  integration test, 256 sources sent through a 64-entry map left **49** entries,
+  not 64. Treat `-src-map-size` as an upper bound and size it with headroom.
+- **An evicted source loses its history.** If it returns, it starts from one, so
+  counts are "since last inserted", not "since start".
+
+### Under a spoofed flood
+
+An attacker who randomises source addresses makes almost every packet a new
+source. Memory stays bounded and the nine protocol counters stay exact, but
+`/topn` degrades: real sources can be evicted between their own packets, and
+each spoofed packet pays for an insert, the slower path.
+
+You can see it happening. `rate(xdp_flowstat_src_inserts_total[1m])` jumps to
+near the packet rate. When it does, stop trusting `/topn` and use the protocol
+counters. A larger map helps with many real clients. It does not help against
+random sources, because the IPv6 address space is always larger.
+
+### What per-CPU costs
+
+Writes are cheap: each CPU adds to its own copy, with no atomics. Reads and
+memory pay for it.
+
+- **Memory** is `entries × possible CPUs × 16 bytes` of values plus per-entry
+  overhead: 512 KiB of values for 4,096 entries on 8 CPUs. LRU maps are
+  preallocated, so this is reserved at load.
+- **Reads** copy every CPU's value for every entry on each `/topn` request, then
+  a heap of size N picks the winners in `O(entries × log N)`.
+
+Reads use `BPF_MAP_LOOKUP_BATCH`. Walking key by key restarts if the current key
+is evicted mid-walk, which could count a source twice. A batch read moves by
+hash bucket and cannot be rewound. It is still not a snapshot, since counters
+keep moving during the read.
+
+---
+
+## Throughput
+
+What does attaching the program cost? One CPU sends and receives 64-byte UDP
+frames over the veth pair as fast as it can, with the program detached, then in
+each mode.
+
+| Mode | Received pps, median of 3 (min–max) | Against detached | Drops | CPU busy, all 4 | Program ns/packet |
+|---|---|---|---|---|---|
+| detached | 275,663 (275,590–284,757) | | 0 | 25.9% | |
+| generic | 246,564 (246,546–246,717) | −10.6% | 0 | 25.3% | 129.7 |
+| native (veth) | 234,955 (234,954–235,103) | −14.8% | 0 | 25.3% | 133.0 |
+
+```bash
+make build && make up
+sudo ./scripts/bench.sh -d 5 -r 3 -s 64
+```
+
+| Environment | |
+|---|---|
+| Machine | GitHub-hosted VM, AMD EPYC 7763, 4 CPUs |
+| Kernel | 7.0.0-1020-azure |
+| Interface | `veth-fs0`, driver `veth` |
+| Date | 2026-12-22 |
+
+**How to read it**
+
+- **These are single-core figures.** On veth the receive path runs on the CPU
+  that sent the packet, so one saturated core (25% of four) does both jobs. Use
+  the numbers to compare modes, not as a packet rate for real hardware.
+- **The program takes about 130 ns per packet**: parsing, two map lookups and
+  the updates, across about 250 sources already in the map. That comes from the
+  kernel's own `bpf_stats`, in a separate pass because collecting it adds
+  overhead. It does not include the cost of inserting new sources.
+- **The hook costs more than the program.** Per packet, generic adds about
+  430 ns in total and native about 630 ns.
+- **Native is slower than generic here, the reverse of what a NIC should show.**
+  A veth packet is already an `sk_buff`, so native mode has nothing to skip and
+  has to convert the packet into an XDP buffer first. That explanation comes
+  from how the driver works; the benchmark does not isolate it.
+
+**Not measured: native mode on a physical NIC.** The development laptop has a
+Realtek `r8169` port with no cable and a Wi-Fi card that carries its SSH
+session, so there was nothing suitable to test. The result above says nothing
+about how native mode performs on a NIC.
+
+> **Warning.** pktgen shares each packet it sends by default. Combined with
+> generic XDP on veth, that hung a 7.0 kernel VM within 1,000 packets.
+> `bench.sh` turns sharing off and refuses to run if it cannot. If you write
+> your own pktgen setup, set `flag !SHARED`.
+
+---
+
 ## Design decisions
 
 **`-mode` is explicit, never defaulted.** cilium/ebpf's zero value means "try
@@ -323,9 +486,12 @@ type to handle a counter reset — the process restarting — correctly in `rate
 binary asks for it, so a dependency cannot silently add series. Go runtime and
 process collectors are registered explicitly.
 
-**Cardinality is fixed at nine series.** Deliberate. The obvious next feature —
-per-source-address counters — is where eBPF observability projects melt a
-Prometheus server. That wants an LRU hash and a top-N, not a label per address.
+**Cardinality is fixed at ten series.** Nine protocol counters and one insert
+counter. Per-source counts are served as JSON instead of labels. Capping them at
+"N labelled series" would not bound them either: every address that passes
+through the top N leaves a series behind in Prometheus until it ages out, and a
+flood of random sources would create them as fast as it is scraped. The cost of
+this choice is that Prometheus keeps no history of individual talkers.
 
 **The collector reads through a `counterSource` interface, not `*ebpf.Map`.**
 That is what makes the exposition unit-testable with no kernel, no root and no
@@ -345,6 +511,9 @@ explicitly rather than discovered.
 | `MAX_EXT_HDRS = 4` | a longer IPv6 extension chain counts as `ipv6`/`other` |
 | ESP / AH not decoded | encrypted payloads count as `ipv6`/`other` |
 | IPv4 options ignored | `ip->protocol` sits at a fixed offset, so `ihl` is not decoded |
+| Truncated headers | a frame too short for its headers passes uncounted; if only an IPv6 extension header is cut off, the source is counted but the protocol is not |
+| Per-source history | `/topn` is a point-in-time answer, and eviction resets a source |
+| Access control | `/metrics` and `/topn` have no authentication, and `/topn` lists source addresses. The default `:2112` listens on every interface; use `-metrics-addr 127.0.0.1:2112` on a shared network |
 
 The slot count is defined in both C (`SLOT_MAX`) and Go (`slotMax`). That is
 not on this list, because `TestSlotCountMatchesBPFMap` reads the compiled map
@@ -362,7 +531,7 @@ and "reached the application" is itself a useful diagnostic signal.
 
 ### Requirements
 
-- Linux kernel with `CONFIG_DEBUG_INFO_BTF=y` (any modern distro kernel)
+- Linux 5.9+ with `CONFIG_DEBUG_INFO_BTF=y` (any modern distro kernel)
 - clang 15+ and LLVM (`clang-19 llvm-19 libbpf-dev` on Ubuntu/Mint)
 - Go 1.25+ (the floor set by cilium/ebpf and client_golang)
 - root to attach (`kernel.unprivileged_bpf_disabled` is 2 on most distros)
@@ -375,7 +544,8 @@ clone builds without BTF or clang on the build host. Regenerate with
 
 ```bash
 make build              # go generate (clang) + go build
-make test               # collector unit tests — no root, no kernel
+make test               # unit tests — no root, no kernel
+make itest              # integration tests — root, builds its own veth pair
 make generate-docker    # build in a container if the host has no clang
 ```
 
@@ -399,18 +569,32 @@ make up      # create netns + veth pair (the target runs sudo itself)
 make down    # tear down, detaching any XDP program first
 ```
 
+### Tests
+
+| Command | Root | What it proves |
+|---|---|---|
+| `make test` | no | exposition, key encoding, top-N order and ties, `/topn` parameters, default-route parsing, and that the C map definitions match the Go types |
+| `make itest` | yes | the real program on a veth pair, generic and native: exact packets and bytes for four known sources, and LRU behaviour when overfilled |
+| `make lab` | yes | what the verifier says when each check is removed |
+| `make bench` | yes | throughput and CPU cost per mode |
+
+CI runs the first two on every pull request, and fails if the committed eBPF
+object is not what the C source compiles to.
+
 ### Flags
 
 | Flag | Default | |
 |---|---|---|
 | `-iface` | *(required)* | interface to attach to |
 | `-mode` | `native` | `native` or `generic` |
-| `-metrics-addr` | `:2112` | listen address for `/metrics` |
-| `-force` | `false` | allow attaching to the default-route interface |
+| `-metrics-addr` | `:2112` | listen address for `/metrics` and `/topn` |
+| `-src-map-size` | `4096` | most sources tracked at once, up to 1,048,576 |
+| `-topn` | `10` | sources returned by `/topn` |
+| `-force` | `false` | allow attaching to a default-route interface |
 
 ### The full exposition
 
-Nine series, fixed. Values below are from a veth carrying only IPv6 neighbour
+Ten series, fixed. Values below are from a veth carrying only IPv6 neighbour
 discovery — which Stage 4 counted as `other` until the IPv6 parser separated it
 out.
 
@@ -426,6 +610,9 @@ xdp_flowstat_packets_total{family="ipv6",protocol="other"} 0
 xdp_flowstat_packets_total{family="ipv6",protocol="tcp"} 0
 xdp_flowstat_packets_total{family="ipv6",protocol="udp"} 0
 xdp_flowstat_packets_total{family="non_ip",protocol="other"} 0
+# HELP xdp_flowstat_src_inserts_total Source addresses inserted into the per-source LRU map, including re-inserts after eviction.
+# TYPE xdp_flowstat_src_inserts_total counter
+xdp_flowstat_src_inserts_total 2
 ```
 
 Go runtime and process collectors are also registered, so `go_*` and
@@ -471,11 +658,10 @@ before allowing GPL-only BPF helpers. See [NOTICE](NOTICE).
 - **Stage 3** ✅ per-protocol counters in a `BPF_MAP_TYPE_PERCPU_ARRAY`
 - **Stage 4** ✅ Prometheus exporter
 - **Stage 5** ✅ VLAN and IPv6 parsing
-- **Stage 6** — per-source-address counters via `BPF_MAP_TYPE_LRU_HASH` with a
-  top-N read in userspace. The interesting constraint is that this *cannot* be a
-  Prometheus label: unbounded cardinality is how eBPF observability projects melt
-  a Prometheus server. The map has to do the bounding, not the exporter.
-- **Stage 7** — measure it. Everything here quantifies verifier behaviour; none
-  of it quantifies throughput. A `pktgen` or `trafgen` rig comparing `XDP_DROP`
-  against `iptables -j DROP` at varying ruleset sizes would let this repo make a
-  performance claim it has actually earned.
+- **Stage 6** ✅ per-source counters in a `BPF_MAP_TYPE_LRU_PERCPU_HASH`, top-N
+  on `/topn`
+- **Stage 7** ✅ throughput rig: detached, generic and native
+
+Not planned here, but the natural next questions: `XDP_DROP` against
+`iptables -j DROP`, native mode on a physical NIC, and the cost of the insert
+path under a spoofed flood.
