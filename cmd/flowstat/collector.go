@@ -10,8 +10,8 @@ import (
 // slotLabels maps a slot index to its Prometheus label values. Index order
 // must match the SLOT_* defines in bpf/xdp_flowstat.c.
 //
-// Cardinality is fixed at 9 series. That is deliberate: a per-source-address
-// variant would need an LRU hash and a top-N, not a label per address.
+// Cardinality is fixed at 9 series. That is deliberate: per-source counts live
+// in an LRU map and are served as JSON on /topn, never as a label per address.
 var slotLabels = [slotMax]struct{ family, protocol string }{
 	slotV4TCP:   {"ipv4", "tcp"},
 	slotV4UDP:   {"ipv4", "udp"},
@@ -28,12 +28,16 @@ var slotLabels = [slotMax]struct{ family, protocol string }{
 // than *ebpf.Map so the collector can be tested without a kernel.
 type counterSource interface {
 	counters() ([slotMax]uint64, error)
+	inserts() (uint64, error)
 }
 
-// mapSource reads the real per-CPU array.
-type mapSource struct{ m *ebpf.Map }
+// mapSource reads the real per-CPU maps. It satisfies both counterSource
+// (for /metrics) and sourceReader (for /topn).
+type mapSource struct{ protos, srcs, insertsMap *ebpf.Map }
 
-func (s mapSource) counters() ([slotMax]uint64, error) { return readCounters(s.m) }
+func (s mapSource) counters() ([slotMax]uint64, error) { return readCounters(s.protos) }
+func (s mapSource) inserts() (uint64, error)           { return readInserts(s.insertsMap) }
+func (s mapSource) sources() ([]talker, error)         { return readSources(s.srcs) }
 
 // collector implements prometheus.Collector.
 //
@@ -41,8 +45,9 @@ func (s mapSource) counters() ([slotMax]uint64, error) { return readCounters(s.m
 // gauge by a background ticker. Two reasons: no scrape ever sees data staler
 // than the scrape itself, and no work happens when nobody is asking.
 type collector struct {
-	src  counterSource
-	desc *prometheus.Desc
+	src     counterSource
+	desc    *prometheus.Desc
+	inserts *prometheus.Desc
 }
 
 func newCollector(src counterSource) *collector {
@@ -54,11 +59,22 @@ func newCollector(src counterSource) *collector {
 			[]string{"family", "protocol"},
 			nil,
 		),
+		// One series, no labels: cardinality stays fixed at 9 + 1. Its rate
+		// is the number of *new* sources per second entering the LRU map. A
+		// steep rise while /topn stays stable means sources are arriving and
+		// being evicted without ever accumulating traffic -- the signature
+		// of a spoofed-source flood.
+		inserts: prometheus.NewDesc(
+			"xdp_flowstat_src_inserts_total",
+			"Source addresses inserted into the per-source LRU map, including re-inserts after eviction.",
+			nil, nil,
+		),
 	}
 }
 
 func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.desc
+	ch <- c.inserts
 }
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
@@ -77,4 +93,11 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 			c.desc, prometheus.CounterValue, float64(totals[slot]), l.family, l.protocol,
 		)
 	}
+
+	n, err := c.src.inserts()
+	if err != nil {
+		ch <- prometheus.NewInvalidMetric(c.inserts, fmt.Errorf("read bpf map: %w", err))
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(c.inserts, prometheus.CounterValue, float64(n))
 }

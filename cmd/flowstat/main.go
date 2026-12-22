@@ -1,8 +1,9 @@
 // Command flowstat loads an XDP program, attaches it to an interface, counts
 // ingress packets by IP protocol, and detaches cleanly on SIGINT/SIGTERM.
 //
-// Stage 5: counters by address family and IP protocol, exported as Prometheus
-// metrics on /metrics and also printed every 2s. Handles VLAN and IPv6.
+// Counters by address family and IP protocol are exported as Prometheus
+// metrics on /metrics and printed every 2s. Per-source packet and byte counts
+// live in a bounded LRU map and are served as a top-N on /topn.
 package main
 
 import (
@@ -34,8 +35,17 @@ func main() {
 	iface := flag.String("iface", "", "interface to attach XDP to (required)")
 	mode := flag.String("mode", "native", "XDP attach mode: native | generic")
 	force := flag.Bool("force", false, "allow attaching to the default-route interface (DANGEROUS)")
-	addr := flag.String("metrics-addr", ":2112", "listen address for the Prometheus /metrics endpoint")
+	addr := flag.String("metrics-addr", ":2112", "listen address for /metrics and /topn")
+	srcMapSize := flag.Uint("src-map-size", defaultSrcMapSize, "max source addresses tracked in the LRU map")
+	topn := flag.Int("topn", 10, "default number of sources returned by /topn")
 	flag.Parse()
+
+	if *srcMapSize < 1 || *srcMapSize > maxSrcMapSize {
+		log.Fatalf("-src-map-size must be between 1 and %d, got %d", maxSrcMapSize, *srcMapSize)
+	}
+	if *topn < 1 {
+		log.Fatalf("-topn must be at least 1, got %d", *topn)
+	}
 
 	if *iface == "" {
 		log.Fatal("-iface is required (try: veth-fs0)")
@@ -71,10 +81,8 @@ func main() {
 		log.Fatalf("remove memlock rlimit: %v", err)
 	}
 
-	// Load: parse the embedded ELF, create maps, apply CO-RE relocations
-	// against this kernel's BTF, then bpf(BPF_PROG_LOAD) -> the verifier.
-	var objs flowstatObjects
-	if err := loadFlowstatObjects(&objs, nil); err != nil {
+	objs, err := loadObjects(uint32(*srcMapSize))
+	if err != nil {
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
 			// %+v prints the full verifier log, not just the last line.
@@ -83,6 +91,7 @@ func main() {
 		log.Fatalf("load objects: %v", err)
 	}
 	defer objs.Close()
+	log.Printf("src_count: LRU, %d entries x %d CPUs preallocated", *srcMapSize, possibleCPUs())
 
 	l, err := link.AttachXDP(link.XDPOptions{
 		Program:   objs.XdpFlowstat,
@@ -101,7 +110,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	srv := startMetricsServer(*addr, objs.ProtoCount)
+	src := mapSource{protos: objs.ProtoCount, srcs: objs.SrcCount, insertsMap: objs.SrcInserts}
+	srv := startMetricsServer(*addr, src, *topn, uint32(*srcMapSize))
 	defer func() {
 		// Give in-flight scrapes a moment to finish rather than cutting them off.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -110,7 +120,7 @@ func main() {
 			log.Printf("metrics server shutdown: %v", err)
 		}
 	}()
-	log.Printf("serving metrics on http://localhost%s/metrics", *addr)
+	log.Printf("serving http://localhost%s/metrics and /topn", *addr)
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -133,6 +143,42 @@ func main() {
 				totals[slotNonIP])
 		}
 	}
+}
+
+const (
+	defaultSrcMapSize = 4096
+	// A ceiling so a typo cannot reserve gigabytes: LRU maps preallocate
+	// entries x possible CPUs x 16 bytes, so 1M entries on 8 CPUs is
+	// already 128 MiB of kernel memory before any per-element overhead.
+	maxSrcMapSize = 1 << 20
+)
+
+// loadObjects parses the embedded ELF, resizes the per-source map, creates
+// the maps, applies CO-RE relocations against this kernel's BTF, and loads the
+// program -- which is where the verifier runs.
+//
+// The resize has to happen on the spec, before load: a BPF map's max_entries
+// is fixed when the map is created and cannot be changed afterwards.
+func loadObjects(srcMapSize uint32) (*flowstatObjects, error) {
+	spec, err := loadFlowstat()
+	if err != nil {
+		return nil, fmt.Errorf("parse embedded ELF: %w", err)
+	}
+	spec.Maps["src_count"].MaxEntries = srcMapSize
+
+	var objs flowstatObjects
+	if err := spec.LoadAndAssign(&objs, nil); err != nil {
+		return nil, err
+	}
+	return &objs, nil
+}
+
+func possibleCPUs() int {
+	n, err := ebpf.PossibleCPU()
+	if err != nil {
+		return -1
+	}
+	return n
 }
 
 // Slot indices, matching the SLOT_* defines in bpf/xdp_flowstat.c.
@@ -178,10 +224,10 @@ func readCounters(m *ebpf.Map) ([slotMax]uint64, error) {
 // A private registry rather than prometheus.DefaultRegisterer: nothing is
 // exported unless this function asks for it, so a dependency cannot silently
 // add metrics to this binary's output.
-func startMetricsServer(addr string, m *ebpf.Map) *http.Server {
+func startMetricsServer(addr string, src mapSource, topn int, capacity uint32) *http.Server {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
-		newCollector(mapSource{m: m}),
+		newCollector(src),
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -190,6 +236,7 @@ func startMetricsServer(addr string, m *ebpf.Map) *http.Server {
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{
 		ErrorHandling: promhttp.HTTPErrorOnError,
 	}))
+	mux.Handle("/topn", topnHandler(src, topn, capacity))
 
 	srv := &http.Server{
 		Addr:              addr,
