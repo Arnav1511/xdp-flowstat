@@ -41,7 +41,7 @@ PG=/proc/net/pktgen
 BIN=./bin/flowstat
 METRICS_ADDR=127.0.0.1:2199
 
-DURATION=10
+DURATION=5
 RUNS=3
 PKT_SIZE=64
 
@@ -75,11 +75,16 @@ modprobe pktgen
 RX_MAC=$(cat /sys/class/net/$RX_IF/address)
 STATS_WAS=$(sysctl -n kernel.bpf_stats_enabled)
 FLOWSTAT_PID=
+LOG=$(mktemp)
 
 cleanup() {
 	ip netns exec "$NS" sh -c "echo stop > $PG/pgctrl" 2>/dev/null || true
-	[ -n "$FLOWSTAT_PID" ] && kill "$FLOWSTAT_PID" 2>/dev/null && wait "$FLOWSTAT_PID" 2>/dev/null
-	sysctl -qw kernel.bpf_stats_enabled="$STATS_WAS"
+	if [ -n "$FLOWSTAT_PID" ]; then
+		kill "$FLOWSTAT_PID" 2>/dev/null || true
+		wait "$FLOWSTAT_PID" 2>/dev/null || true
+	fi
+	sysctl -qw kernel.bpf_stats_enabled="$STATS_WAS" || true
+	rm -f "$LOG"
 }
 trap cleanup EXIT
 
@@ -113,30 +118,30 @@ rx_dropped() { cat /sys/class/net/$RX_IF/statistics/rx_dropped; }
 
 # One timed window. Prints: rx_pps drop_pps busy_pct softirq_pct
 measure() {
-	local r0 d0 r1 d1 c0 c1
-	r0=$(rx_packets); d0=$(rx_dropped); c0=$(cpu_snapshot)
+	local r0 d0 r1 d1 c0 c1 t0 t1
+	r0=$(rx_packets); d0=$(rx_dropped); c0=$(cpu_snapshot); t0=$(date +%s%N)
 	ip netns exec "$NS" sh -c "echo start > $PG/pgctrl" &
 	local pgpid=$!
 	sleep "$DURATION"
 	ip netns exec "$NS" sh -c "echo stop > $PG/pgctrl"
 	wait "$pgpid" 2>/dev/null || true
-	r1=$(rx_packets); d1=$(rx_dropped); c1=$(cpu_snapshot)
+	r1=$(rx_packets); d1=$(rx_dropped); c1=$(cpu_snapshot); t1=$(date +%s%N)
 	# shellcheck disable=SC2086
 	set -- $c0 $c1
-	awk -v r=$((r1 - r0)) -v d=$((d1 - d0)) -v t="$DURATION" \
+	awk -v r=$((r1 - r0)) -v d=$((d1 - d0)) -v t="$(((t1 - t0) / 1000))e-6" \
 	    -v tot=$(($4 - $1)) -v idle=$(($5 - $2)) -v sirq=$(($6 - $3)) \
-	    'BEGIN { printf "%d %d %.1f %.1f\n", r/t, d/t, 100*(tot-idle)/tot, 100*sirq/tot }'
+	    'BEGIN { t += 0; printf "%d %d %.1f %.1f\n", r/t, d/t, 100*(tot-idle)/tot, 100*sirq/tot }'
 }
 
 attach() {
-	"$BIN" -iface "$RX_IF" -mode "$1" -metrics-addr "$METRICS_ADDR" >/tmp/bench-flowstat.log 2>&1 &
+	"$BIN" -iface "$RX_IF" -mode "$1" -metrics-addr "$METRICS_ADDR" >"$LOG" 2>&1 &
 	FLOWSTAT_PID=$!
 	for _ in $(seq 50); do
-		grep -q "attached xdp_flowstat" /tmp/bench-flowstat.log && return 0
+		grep -q "attached xdp_flowstat" "$LOG" && return 0
 		kill -0 "$FLOWSTAT_PID" 2>/dev/null || break
 		sleep 0.1
 	done
-	cat /tmp/bench-flowstat.log >&2
+	cat "$LOG" >&2
 	FLOWSTAT_PID=
 	return 1
 }

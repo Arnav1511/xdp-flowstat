@@ -72,7 +72,6 @@ jobs:
   # give passwordless sudo, so this runs on every push.
   integration:
     runs-on: ubuntu-24.04
-    needs: build
     steps:
       - uses: actions/checkout@v4
 
