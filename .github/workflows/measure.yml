@@ -37,7 +37,10 @@ jobs:
       - name: Install pktgen and bpftool
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends "linux-modules-extra-$(uname -r)" "linux-tools-$(uname -r)"
+          sudo apt-get install -yq --no-install-recommends "linux-tools-$(uname -r)"
+          # Runners boot azure or aws kernels; only some flavours split pktgen
+          # out into a modules-extra package.
+          modinfo -n pktgen || sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
       - name: Bench
         run: |
           go build -o bin/flowstat ./cmd/flowstat
