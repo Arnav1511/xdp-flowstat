@@ -39,8 +39,11 @@ sudo ip netns exec flowstat ping -c 5 10.200.0.1
 
 Ctrl-C detaches. `make down` removes the harness.
 
-The loader **refuses to attach to the interface carrying the default route**
-(read from `/proc/net/route`) unless you pass `-force`. A faulty XDP program on
+The loader **refuses to attach to any interface carrying a default route** —
+every one of them, IPv4 (`/proc/net/route`) and IPv6 (`/proc/net/ipv6_route`),
+skipping reject routes — unless you pass `-force`. "Every" matters: with wired
+and Wi-Fi both up there is a default route on each, and guarding only the first
+one listed can leave the interface carrying your SSH session exposed. A faulty XDP program on
 the NIC carrying your SSH session will lock you out of the machine, and a rule
 enforced only by care is a rule that fails at 1am.
 
