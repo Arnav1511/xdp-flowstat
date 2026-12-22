@@ -21,7 +21,7 @@ build: generate
 	go build -o bin/flowstat ./cmd/flowstat
 
 test:
-	go test ./...
+	go test -race ./...
 
 lab:
 	sudo ./scripts/verifier-lab.sh

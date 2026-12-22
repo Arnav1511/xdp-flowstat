@@ -6,7 +6,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -14,9 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -33,26 +30,6 @@ import (
 // neither clang nor the .o file at runtime -- the bytecode ships inside it.
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -cc clang -cflags "-O2 -g -Wall -Werror -Wno-missing-declarations" flowstat ../../bpf/xdp_flowstat.c -- -I../../bpf
 
-// defaultRouteIface returns the interface carrying the default route, or "".
-// /proc/net/route stores destinations as big-endian hex; 00000000 is 0.0.0.0.
-func defaultRouteIface() string {
-	f, err := os.Open("/proc/net/route")
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-
-	s := bufio.NewScanner(f)
-	s.Scan() // discard header row
-	for s.Scan() {
-		fields := strings.Fields(s.Text())
-		if len(fields) >= 2 && fields[1] == "00000000" {
-			return fields[0]
-		}
-	}
-	return ""
-}
-
 func main() {
 	iface := flag.String("iface", "", "interface to attach XDP to (required)")
 	mode := flag.String("mode", "native", "XDP attach mode: native | generic")
@@ -67,7 +44,7 @@ func main() {
 	// Guard rail: refuse the interface carrying the default route unless
 	// explicitly overridden. A faulty XDP program there can drop the traffic
 	// carrying your own SSH session.
-	if def := defaultRouteIface(); def != "" && def == *iface && !*force {
+	if defaultRouteIfaces()[*iface] && !*force {
 		log.Fatalf("refusing to attach to %q: it carries the default route. "+
 			"Attaching a broken XDP program here can lock you out of this machine. "+
 			"Pass -force only if you are certain.", *iface)
