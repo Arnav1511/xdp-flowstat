@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" role="img" aria-label="Packets enter the XDP program in the kernel, which updates three BPF maps and passes every packet to the network stack. The Go process reads those maps only when /metrics or /topn is requested." font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#0a2540">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#0a2540"/></marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#c2255c"/></marker>
+  </defs>
+  <rect width="960" height="600" fill="#fff"/>
+  <rect y="0" width="960" height="392" fill="#e7f3fc"/>
+  <text x="24" y="32" font-size="16" font-weight="700">Kernel</text>
+  <text x="24" y="424" font-size="16" font-weight="700">Userspace: bin/flowstat (Go)</text>
+
+  <g fill="#fff" stroke="#0a2540" stroke-width="1.5">
+    <rect x="24" y="96" width="136" height="64" rx="4"/>
+    <rect x="800" y="96" width="136" height="64" rx="4"/>
+    <rect x="224" y="280" width="176" height="80" rx="4"/>
+    <rect x="432" y="280" width="176" height="80" rx="4"/>
+    <rect x="640" y="280" width="176" height="80" rx="4"/>
+    <rect x="224" y="456" width="280" height="56" rx="4"/>
+    <rect x="536" y="456" width="280" height="56" rx="4"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="92" y="124" font-weight="700">Interface RX</text><text x="92" y="144">veth-fs0</text>
+    <text x="868" y="124" font-weight="700">Network stack</text><text x="868" y="144">tc, netfilter, sockets</text>
+  </g>
+
+  <rect x="224" y="56" width="512" height="144" rx="4" fill="#0a2540"/>
+  <g fill="#fff"><text x="244" y="82" font-weight="700">xdp_flowstat (XDP program)</text>
+  <g text-anchor="middle"><text x="300" y="136">Ethernet,</text><text x="300" y="154">VLAN x2</text><text x="430" y="136">IPv4 or IPv6</text><text x="430" y="154">header</text><text x="560" y="136">count protocol,</text><text x="560" y="154">count source</text><text x="680" y="145">XDP_PASS</text></g></g>
+  <g fill="none" stroke="#8fd3ff"><rect x="244" y="112" width="112" height="56"/><rect x="374" y="112" width="112" height="56"/><rect x="504" y="112" width="112" height="56"/><path d="M356 140h18M486 140h18M616 140h26" stroke-width="2"/></g>
+
+  <g stroke="#0a2540" stroke-width="2" fill="none">
+    <path d="M160 128H220" marker-end="url(#a)"/><path d="M736 128H796" marker-end="url(#a)"/>
+    <path d="M530 200V236H312V276" marker-end="url(#a)"/><path d="M560 200V256H520V276" marker-end="url(#a)"/><path d="M590 200V236H728V276" marker-end="url(#a)"/>
+  </g>
+  <text x="324" y="228">+1 per packet</text><text x="532" y="272">packets, bytes</text><text x="604" y="228">+1 per new source</text>
+
+  <g text-anchor="middle">
+    <text x="312" y="304" font-weight="700">proto_count</text><text x="312" y="324">per-CPU array</text><text x="312" y="344">9 slots</text>
+    <text x="520" y="304" font-weight="700">src_count</text><text x="520" y="324">LRU per-CPU hash</text><text x="520" y="344">-src-map-size entries</text>
+    <text x="728" y="304" font-weight="700">src_inserts</text><text x="728" y="324">per-CPU array</text><text x="728" y="344">1 slot</text>
+    <text x="364" y="480" font-weight="700">/metrics</text><text x="364" y="500">10 fixed series, no addresses</text>
+    <text x="676" y="480" font-weight="700">/topn</text><text x="676" y="500">JSON: sum CPUs, then heap top-N</text>
+    <text x="364" y="580">Prometheus</text><text x="676" y="580">Operator, curl</text>
+  </g>
+  <g stroke="#c2255c" stroke-width="2" fill="none">
+    <path d="M312 452V364" marker-end="url(#p)"/>
+    <path d="M470 452V412H690V364" marker-end="url(#p)"/>
+    <path d="M580 452V364" marker-end="url(#p)"/>
+    <path d="M770 452V364" marker-end="url(#p)"/>
+    <path d="M364 562V516" marker-end="url(#p)"/><path d="M676 562V516" marker-end="url(#p)"/>
+  </g>
+  <g fill="#a61e4d"><text x="322" y="446">lookup</text><text x="590" y="446">batch lookup</text><text x="780" y="446">lookup</text><text x="374" y="545">scrape</text><text x="686" y="545">GET</text></g>
+</svg>
