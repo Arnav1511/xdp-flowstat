@@ -36,7 +36,19 @@ jobs:
       # what that C builds to. Otherwise a stale flowstat_bpfel.o could ship
       # in the binary while CI stays green.
       - name: Committed eBPF object matches the source
-        run: git diff --exit-code -- cmd/flowstat/
+        run: |
+          if git diff --quiet -- cmd/flowstat/; then exit 0; fi
+          echo "::error::committed eBPF object or bindings differ from a fresh build"
+          git show HEAD:cmd/flowstat/flowstat_bpfel.o > /tmp/committed.o
+          o=cmd/flowstat/flowstat_bpfel.o
+          echo "--- sections (committed vs fresh)"
+          diff <(llvm-readelf-19 -S -W /tmp/committed.o) <(llvm-readelf-19 -S -W $o) || true
+          echo "--- disassembly"
+          diff <(llvm-objdump-19 -d -r /tmp/committed.o) <(llvm-objdump-19 -d -r $o) | head -60 || true
+          echo "--- BTF strings"
+          diff <(strings -a /tmp/committed.o) <(strings -a $o) | head -40 || true
+          git diff --stat -- cmd/flowstat/
+          exit 1
 
       - name: go vet
         run: go vet ./...
