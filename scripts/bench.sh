@@ -23,6 +23,11 @@
 #     per-invocation overhead, so it is measured in a separate pass from the
 #     throughput runs, which run with stats off.
 #
+# Bounded by construction: pktgen is always given a finite packet count,
+# calibrated per mode to last about SECONDS. "Send forever, then echo stop"
+# depends on the stop getting CPU time while a kernel thread floods the box; a
+# finite count ends by itself even if this script is killed.
+#
 # Safety: only ever touches veth-fs0 / veth-fs1 / netns flowstat, created by
 # scripts/veth-up.sh. The destination is 10.200.0.1, an address local to this
 # host, and every source is inside 10.200.0.0/24, so neither the flood nor any
@@ -40,6 +45,10 @@ SRC_MAX=10.200.0.254
 PG=/proc/net/pktgen
 BIN=./bin/flowstat
 METRICS_ADDR=127.0.0.1:2199
+# Last CPU: device interrupts and housekeeping tend to land on CPU 0.
+PG_CPU=$(($(nproc) - 1))
+CALIBRATE=50000
+MAX_COUNT=100000000
 
 DURATION=5
 RUNS=3
@@ -50,7 +59,7 @@ while getopts "d:r:s:h" opt; do
 	d) DURATION=$OPTARG ;;
 	r) RUNS=$OPTARG ;;
 	s) PKT_SIZE=$OPTARG ;;
-	*) sed -n '2,30p' "$0"; exit 0 ;;
+	*) sed -n '2,36p' "$0"; exit 0 ;;
 	esac
 done
 
@@ -92,9 +101,8 @@ trap cleanup EXIT
 pg() { ip netns exec "$NS" sh -c "echo '$2' > $PG/$1"; }
 
 pktgen_setup() {
-	pg kpktgend_0 "rem_device_all"
-	pg kpktgend_0 "add_device $TX_IF"
-	pg "$TX_IF" "count 0"            # run until stopped
+	pg "kpktgend_$PG_CPU" "rem_device_all"
+	pg "kpktgend_$PG_CPU" "add_device $TX_IF"
 	pg "$TX_IF" "pkt_size $PKT_SIZE"
 	# veth may modify the skb it is handed, so pktgen must not reuse one.
 	pg "$TX_IF" "clone_skb 0"
@@ -113,24 +121,38 @@ pktgen_setup() {
 
 # --- measurement ------------------------------------------------------------
 cpu_snapshot() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9, $5+$6, $8}' /proc/stat; }
+# Send exactly $1 packets; returns when they are sent. Sets ELAPSED_NS.
+send() {
+	local t0
+	pg "$TX_IF" "count $1"
+	t0=$(date +%s%N)
+	pg pgctrl start
+	ELAPSED_NS=$(($(date +%s%N) - t0))
+	ip netns exec "$NS" grep -q 'Result: OK' "$PG/$TX_IF" || die "pktgen did not complete"
+}
+
+# Set COUNT so a window at the current mode's speed lasts about DURATION.
+calibrate() {
+	send "$CALIBRATE"
+	send "$((CALIBRATE * 10))"   # second, longer pass: the first is warm-up
+	COUNT=$((CALIBRATE * 10 * DURATION * 1000 / (ELAPSED_NS / 1000000)))
+	[ "$COUNT" -le "$MAX_COUNT" ] || COUNT=$MAX_COUNT
+}
+
 rx_packets() { cat /sys/class/net/$RX_IF/statistics/rx_packets; }
 rx_dropped() { cat /sys/class/net/$RX_IF/statistics/rx_dropped; }
 
 # One timed window. Prints: rx_pps drop_pps busy_pct softirq_pct
 measure() {
-	local r0 d0 r1 d1 c0 c1 t0 t1
-	r0=$(rx_packets); d0=$(rx_dropped); c0=$(cpu_snapshot); t0=$(date +%s%N)
-	ip netns exec "$NS" sh -c "echo start > $PG/pgctrl" &
-	local pgpid=$!
-	sleep "$DURATION"
-	ip netns exec "$NS" sh -c "echo stop > $PG/pgctrl"
-	wait "$pgpid" 2>/dev/null || true
-	r1=$(rx_packets); d1=$(rx_dropped); c1=$(cpu_snapshot); t1=$(date +%s%N)
+	local r0 d0 r1 d1 c0 c1
+	r0=$(rx_packets); d0=$(rx_dropped); c0=$(cpu_snapshot)
+	send "$COUNT"
+	c1=$(cpu_snapshot); r1=$(rx_packets); d1=$(rx_dropped)
 	# shellcheck disable=SC2086
 	set -- $c0 $c1
-	awk -v r=$((r1 - r0)) -v d=$((d1 - d0)) -v t="$(((t1 - t0) / 1000))e-6" \
+	awk -v r=$((r1 - r0)) -v d=$((d1 - d0)) -v ns="$ELAPSED_NS" \
 	    -v tot=$(($4 - $1)) -v idle=$(($5 - $2)) -v sirq=$(($6 - $3)) \
-	    'BEGIN { t += 0; printf "%d %d %.1f %.1f\n", r/t, d/t, 100*(tot-idle)/tot, 100*sirq/tot }'
+	    'BEGIN { t = ns / 1e9; printf "%d %d %.1f %.1f\n", r/t, d/t, 100*(tot-idle)/tot, 100*sirq/tot }'
 }
 
 attach() {
@@ -169,7 +191,7 @@ DRV=$(ethtool -i "$RX_IF" 2>/dev/null | awk '/^driver/{print $2}')
 echo "# xdp-flowstat bench -- $(date -u +%Y-%m-%dT%H:%MZ)"
 echo "# kernel:   $(uname -r)"
 echo "# cpu:      $CPU ($(nproc) CPUs, governor $GOV)"
-echo "# rx dev:   $RX_IF (driver $DRV), pktgen on $TX_IF, kpktgend_0 (CPU 0)"
+echo "# rx dev:   $RX_IF (driver $DRV), pktgen on $TX_IF, CPU $PG_CPU"
 echo "# traffic:  UDP, ${PKT_SIZE}B frames, ~250 random sources in 10.200.0.0/24"
 echo "# windows:  $RUNS x ${DURATION}s per mode, median (min-max)"
 echo "# command:  sudo ./scripts/bench.sh -d $DURATION -r $RUNS -s $PKT_SIZE"
@@ -194,6 +216,7 @@ for mode in detached generic native; do
 		attach_note=$(ip -d link show "$RX_IF" | grep -oE 'xdp(generic|drv)?' | head -1)
 	fi
 
+	calibrate
 	for _ in $(seq "$RUNS"); do
 		results+=("$(measure)")
 	done

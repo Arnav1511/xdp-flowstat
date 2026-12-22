@@ -28,6 +28,7 @@ jobs:
 
   bench:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -45,4 +46,4 @@ jobs:
         run: |
           go build -o bin/flowstat ./cmd/flowstat
           sudo ./scripts/veth-up.sh
-          sudo ./scripts/bench.sh
+          sudo timeout 180 ./scripts/bench.sh
