@@ -209,7 +209,9 @@ verifier. A hash lookup returns NULL whenever the key is absent, so in
 to load. **Every variant compiles cleanly** — the verifier is a load-time gate,
 not a compile-time one. Measured with clang 19.1.1 on a GitHub-hosted runner,
 kernel 7.0.0-1020-azure, by the
-[Measure workflow](.github/workflows/measure.yml); `make lab` repeats it locally:
+[Measure workflow](.github/workflows/measure.yml). `make lab` repeats it locally,
+and gave the same result for every row on the development laptop (kernel
+7.0.0-44-generic):
 
 | Check deleted | `off` | `r` proven | processed | states |
 |---|---|---|---|---|
@@ -448,9 +450,31 @@ sudo ./scripts/bench.sh -d 5 -r 3 -s 64
   has to convert the packet into an XDP buffer first. That explanation comes
   from how the driver works; the benchmark does not isolate it.
 
+### The same benchmark on a laptop
+
+Two runs on the development laptop: Intel i5-8250U, 8 CPUs, kernel
+7.0.0-44-generic, `powersave` governor, 2026-12-23. Same veth pair, no drops.
+
+| Mode | Run 1: median pps (min–max) | Against detached | ns/packet | Run 2: median pps (min–max) | Against detached | ns/packet |
+|---|---|---|---|---|---|---|
+| detached | 178,920 (178,828–201,327) | | | 188,139 (176,548–188,201) | | |
+| generic | 166,775 (160,067–182,039) | −6.8% | 127.0 | 167,283 (161,577–167,432) | −11.1% | 145.7 |
+| native (veth) | 164,523 (148,650–176,032) | −8.0% | 152.8 | 151,046 (150,883–161,485) | −19.7% | 150.1 |
+
+```bash
+sudo ./scripts/bench.sh -d 5 -r 3 -s 64    # run 1
+sudo ./scripts/bench.sh -d 3 -r 7 -s 64    # run 2
+```
+
+**Trust the order, not the percentages.** Both runs put the medians in the same
+order as the VM, and the program again costs roughly 130–150 ns per packet. But
+the CPU was thermally throttling and a remote desktop session was running, so
+the ranges overlap in run 1 and the overhead changes a lot between runs. The VM
+figures above are the steadier ones.
+
 **Not measured: native mode on a physical NIC.** The development laptop has a
 Realtek `r8169` port with no cable and a Wi-Fi card that carries its SSH
-session, so there was nothing suitable to test. The result above says nothing
+session, so there was nothing suitable to test. The results above say nothing
 about how native mode performs on a NIC.
 
 > **Warning.** pktgen shares each packet it sends by default. Combined with
